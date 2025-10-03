@@ -2027,59 +2027,142 @@ class F2MassFitter:
 
         return significance, significance_err
 
+    def _make_extended_or_yield(self, pdf, yield_val):
+        """Helper method to extend a PDF (or a KDE) or set its yield in-place if extension fails."""
+        if pdf.is_extended:
+          print(f"[INFO] PDF {pdf} is already extended. Using as-is.")
+          return pdf
+        try:
+          return pdf.create_extended(yield_val)
+        except Exception as e:
+          print(f"[INFO] Could not create extended PDF for {pdf} due to: {e}. Trying set_yield()...")
+          try:
+              pdf.set_yield(yield_val)
+              return pdf
+          except Exception as e2:
+              raise RuntimeError(f"Cannot extend or assign yield to {pdf}: {e2}")
+
     def get_sweights(self):
-        """
-        Calculate sWeights for signal and background components.
+      """
+      Calculate sWeights for signal and background components.
+      Returns:
+          dict: A dictionary containing sWeights for 'signal' and 'bkg' components.
+      """
 
-        Returns:
-            dict: A dictionary containing sWeights for 'signal' and 'bkg' components.
-        """
+      signal_pdf_extended = []
+      refl_pdf_extended = []
+      bkg_pdf_extended = []
 
-        signal_pdf_extended = []
-        refl_pdf_extended = []
-        bkg_pdf_extended = []
+      norm = self._data_handler_.get_norm()
 
-        norm = self._data_handler_.get_norm()
+      signal_fracs, bkg_fracs, refl_fracs, _, _, _ = self.__get_all_fracs()
+      bkg_fracs.append(1 - sum(bkg_fracs) - sum(signal_fracs) - sum(refl_fracs))
 
-        signal_fracs, bkg_fracs, refl_fracs, _, _, _ = self.__get_all_fracs()
-        bkg_fracs.append(1-sum(bkg_fracs)-sum(signal_fracs)-sum(refl_fracs))
+      total_signal_yields = 0.
+      total_bkg_yields = 0.
 
-        total_signal_yields = 0.
-        total_bkg_yields = 0.
-        for pdf, frac in zip(self._signal_pdf_, signal_fracs):
-            signal_pdf_extended.append(pdf.create_extended(frac * norm))
-            total_signal_yields += frac * norm
-        for pdf, frac in zip(self._refl_pdf_, refl_fracs):
-            refl_pdf_extended.append(pdf.create_extended(frac * norm))
-            total_signal_yields += frac * norm
-        for pdf, frac in zip(self._background_pdf_, bkg_fracs):
-            bkg_pdf_extended.append(pdf.create_extended(frac * norm))
-            total_bkg_yields += frac * norm
+      # Signal + reflection
+      for pdf, frac in zip(self._signal_pdf_, signal_fracs):
+          yield_val = frac * norm
+          pdf_ext = self._make_extended_or_yield(pdf, yield_val)
+          signal_pdf_extended.append(pdf_ext)
+          total_signal_yields += yield_val
 
-        total_signal_yields_par = zfit.Parameter('signal_yield', total_signal_yields)
-        total_bkg_yields_par = zfit.Parameter('bkg_yield', total_bkg_yields)
+      for pdf, frac in zip(self._refl_pdf_, refl_fracs):
+          yield_val = frac * norm
+          pdf_ext = self._make_extended_or_yield(pdf, yield_val)
+          refl_pdf_extended.append(pdf_ext)
+          total_signal_yields += yield_val
 
-        if len(signal_pdf_extended + refl_pdf_extended) > 1:
-            signal_pdf_for_sweights = zfit.pdf.SumPDF(
-                signal_pdf_extended + refl_pdf_extended,
-                extended=total_signal_yields_par
-            )
-        else:
-            signal_pdf_for_sweights = signal_pdf_extended[0]
+      # Backgrounds
+      for pdf, frac in zip(self._background_pdf_, bkg_fracs):
+          yield_val = frac * norm
+          pdf_ext = self._make_extended_or_yield(pdf, yield_val)
+          bkg_pdf_extended.append(pdf_ext)
+          total_bkg_yields += yield_val
 
-        if len(bkg_pdf_extended) > 1:
-            bkg_pdf_for_sweights = zfit.pdf.SumPDF(
-                bkg_pdf_extended,
-                extended=total_bkg_yields_par
-            )
-        else:
-            bkg_pdf_for_sweights = bkg_pdf_extended[0]
+      # Build composite PDFs
+      total_signal_yields_par = zfit.Parameter('signal_yield', total_signal_yields)
+      total_bkg_yields_par = zfit.Parameter('bkg_yield', total_bkg_yields)
 
-        total_pdf_for_sweights = zfit.pdf.SumPDF([signal_pdf_for_sweights, bkg_pdf_for_sweights])
-        sweights = compute_sweights(total_pdf_for_sweights, self._data_handler_.get_data())
-        sweights_labels = list(sweights.keys())
+      if len(signal_pdf_extended + refl_pdf_extended) > 1:
+          signal_pdf_for_sweights = zfit.pdf.SumPDF(
+              signal_pdf_extended + refl_pdf_extended,
+              extended=total_signal_yields_par
+          )
+      else:
+          signal_pdf_for_sweights = signal_pdf_extended[0]
 
-        return {'signal': sweights[sweights_labels[0]], 'bkg': sweights[sweights_labels[1]]}
+      if len(bkg_pdf_extended) > 1:
+          bkg_pdf_for_sweights = zfit.pdf.SumPDF(
+              bkg_pdf_extended,
+              extended=total_bkg_yields_par
+          )
+      else:
+          bkg_pdf_for_sweights = bkg_pdf_extended[0]
+
+      total_pdf_for_sweights = zfit.pdf.SumPDF([signal_pdf_for_sweights, bkg_pdf_for_sweights])
+
+      sweights = compute_sweights(total_pdf_for_sweights, self._data_handler_.get_data())
+      sweights_labels = list(sweights.keys())
+
+      return {'signal': sweights[sweights_labels[0]], 'bkg': sweights[sweights_labels[1]]}
+
+    def get_sweights_per_component(self):
+      """
+      Calculate sWeights for all individual components (signal, refl, backgrounds separately).
+
+      Returns:
+          dict: A dictionary with sWeights for each individual component, e.g.
+                {'signal_0': ..., 'refl_0': ..., 'bkg_0': ..., 'bkg_1': ...}
+      """
+
+      signal_pdf_extended = []
+      refl_pdf_extended = []
+      bkg_pdf_extended = []
+      all_labels = []
+
+      norm = self._data_handler_.get_norm()
+      signal_fracs, bkg_fracs, refl_fracs, _, _, _ = self.__get_all_fracs()
+      bkg_fracs.append(1 - sum(signal_fracs) - sum(bkg_fracs) - sum(refl_fracs))
+
+      components = []
+
+      # Signals
+      for i, (pdf, frac) in enumerate(zip(self._signal_pdf_, signal_fracs)):
+        yield_val = frac * norm
+        pdf_ext = self._make_extended_or_yield(pdf, yield_val)
+        signal_pdf_extended.append(pdf_ext)
+        label = f"signal_{i}" if len(signal_fracs) > 1 else "signal"
+        all_labels.append(label)
+        components.append(pdf_ext)
+
+      # Reflections
+      for i, (pdf, frac) in enumerate(zip(self._refl_pdf_, refl_fracs)):
+        yield_val = frac * norm
+        pdf_ext = self._make_extended_or_yield(pdf, yield_val)
+        refl_pdf_extended.append(pdf_ext)
+        label = f"refl_{i}"
+        all_labels.append(label)
+        components.append(pdf_ext)
+
+      # Backgrounds
+      for i, (pdf, frac) in enumerate(zip(self._background_pdf_, bkg_fracs)):
+        yield_val = frac * norm
+        pdf_ext = self._make_extended_or_yield(pdf, yield_val)
+        bkg_pdf_extended.append(pdf_ext)
+        label = f"bkg_{i}" if len(bkg_fracs) > 1 else "bkg"
+        all_labels.append(label)
+        components.append(pdf_ext)
+
+      # Total PDF
+      total_pdf = zfit.pdf.SumPDF(components)
+
+      # Compute sWeights
+      sweights = compute_sweights(total_pdf, self._data_handler_.get_data())
+
+      # Use actual keys returned by compute_sweights to prevent mismatch
+      return {label: sweights[k] for label, k in zip(all_labels, sweights.keys())}
 
     def set_particle_mass(self, idx, **kwargs):
         """
